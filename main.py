@@ -1720,6 +1720,11 @@ class UserLockMiddleware(BaseMiddleware):
             return await handler(event, data)
 
 
+# Kanaldagi "Ko'rish" tugmasi orqali kelganlar ochmoqchi bo'lgan anime.
+# Til tanlash / obunadan keyin ham yo'qolmasligi uchun shu yerda turadi.
+pending_anime: Dict[int, int] = {}
+
+
 class GateMiddleware(BaseMiddleware):
     """Har bir xabar va callback uchun: foydalanuvchini yozish, ban, spam,
     til tanlash va majburiy obunani tekshirish."""
@@ -1739,6 +1744,11 @@ class GateMiddleware(BaseMiddleware):
         bot: Bot = data["bot"]
         uid = tg_user.id
         owner_or_admin = await is_admin(uid)
+
+        if isinstance(event, Message):
+            match = re.fullmatch(r"/start(?:@\w+)? anime_(\d{1,9})", event.text or "")
+            if match:
+                pending_anime[uid] = int(match.group(1))
 
         # Spam (admin va owner uchun o'chirilgan)
         if not owner_or_admin:
@@ -1867,6 +1877,13 @@ async def send_welcome(message: Message, user: asyncpg.Record, lang: str) -> Non
                          reply_markup=start_inline_kb(lang))
     if user["menu_mode"] == "inline":
         await message.answer(t(lang, "main_menu"), reply_markup=inline_main_kb(lang))
+    anime_id = pending_anime.pop(user["user_id"], None)
+    if anime_id is not None:
+        anime = await db.get_anime(anime_id)
+        if anime:
+            await show_anime(message, anime, user, lang)
+        else:
+            await message.answer(t(lang, "not_found"))
 
 
 # ---------------- /start, til ----------------
@@ -2936,10 +2953,15 @@ async def send_post(bot: Bot, chat_id: int, anime: asyncpg.Record, protect: bool
     ep_count = await db.count_episodes(anime["id"])
     text = build_post_text(anime, main_url, ep_count)
     try:
+        me = await bot.me()
+        watch = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+            text="▶️ Ko'rish", url=f"https://t.me/{me.username}?start=anime_{anime['id']}")]])
         if anime["photo_id"]:
-            await bot.send_photo(chat_id, anime["photo_id"], caption=text, protect_content=protect)
+            await bot.send_photo(chat_id, anime["photo_id"], caption=text,
+                                 reply_markup=watch, protect_content=protect)
         else:
-            await bot.send_message(chat_id, text, protect_content=protect)
+            await bot.send_message(chat_id, text, reply_markup=watch,
+                                   protect_content=protect)
         return True
     except Exception as exc:  # noqa: BLE001
         log.error("Post yuborib bo'lmadi (chat %s): %s", chat_id, exc)
