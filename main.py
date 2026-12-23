@@ -6,7 +6,7 @@ Hammasi bitta faylda: config, texts, database, keyboards, handlers, main.
 
 Muhit o'zgaruvchilari (Render -> Environment):
     BOT_TOKEN     — BotFather tokeni
-    OWNER_ID      — owner Telegram ID si
+    OWNER_ID      — owner Telegram ID si (bir nechta bo'lsa vergul bilan: 111,222)
     DATABASE_URL  — Neon Postgres ulanish manzili
     AI_API_KEY    — (ixtiyoriy) AI xizmati kaliti
     PORT          — Render o'zi beradi (/health uchun)
@@ -74,10 +74,16 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
 
-try:
-    OWNER_ID = int(os.getenv("OWNER_ID", "0"))
-except ValueError:
-    OWNER_ID = 0
+def parse_owner_ids(raw: str) -> Tuple[int, ...]:
+    """'111, 222' -> (111, 222). Invalid value gives an empty tuple."""
+    try:
+        ids = [int(part) for part in raw.split(",") if part.strip()]
+    except ValueError:
+        return ()
+    return tuple(dict.fromkeys(i for i in ids if i > 0))
+
+
+OWNER_IDS = parse_owner_ids(os.getenv("OWNER_ID", ""))
 
 PAGE_SIZE = 8                 # sahifalashda bir sahifadagi anime soni
 EPISODES_PER_PAGE = 20        # bir sahifadagi qism tugmalari soni
@@ -1095,7 +1101,7 @@ def invalidate_admin(user_id: int) -> None:
 
 
 def is_owner(user_id: int) -> bool:
-    return bool(OWNER_ID) and user_id == OWNER_ID
+    return user_id in OWNER_IDS
 
 
 async def is_admin(user_id: int) -> bool:
@@ -1720,11 +1726,6 @@ class UserLockMiddleware(BaseMiddleware):
             return await handler(event, data)
 
 
-# Kanaldagi "Ko'rish" tugmasi orqali kelganlar ochmoqchi bo'lgan anime.
-# Til tanlash / obunadan keyin ham yo'qolmasligi uchun shu yerda turadi.
-pending_anime: Dict[int, int] = {}
-
-
 class GateMiddleware(BaseMiddleware):
     """Har bir xabar va callback uchun: foydalanuvchini yozish, ban, spam,
     til tanlash va majburiy obunani tekshirish."""
@@ -1744,11 +1745,6 @@ class GateMiddleware(BaseMiddleware):
         bot: Bot = data["bot"]
         uid = tg_user.id
         owner_or_admin = await is_admin(uid)
-
-        if isinstance(event, Message):
-            match = re.fullmatch(r"/start(?:@\w+)? anime_(\d{1,9})", event.text or "")
-            if match:
-                pending_anime[uid] = int(match.group(1))
 
         # Spam (admin va owner uchun o'chirilgan)
         if not owner_or_admin:
@@ -1877,13 +1873,6 @@ async def send_welcome(message: Message, user: asyncpg.Record, lang: str) -> Non
                          reply_markup=start_inline_kb(lang))
     if user["menu_mode"] == "inline":
         await message.answer(t(lang, "main_menu"), reply_markup=inline_main_kb(lang))
-    anime_id = pending_anime.pop(user["user_id"], None)
-    if anime_id is not None:
-        anime = await db.get_anime(anime_id)
-        if anime:
-            await show_anime(message, anime, user, lang)
-        else:
-            await message.answer(t(lang, "not_found"))
 
 
 # ---------------- /start, til ----------------
@@ -2318,11 +2307,15 @@ async def msg_vip_check(message: Message, state: FSMContext, user: asyncpg.Recor
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="✅ Tasdiqlash", callback_data=f"vipok:{req_id}"),
            InlineKeyboardButton(text="❌ Rad etish", callback_data=f"vipno:{req_id}"))
-    try:
-        await message.bot.send_photo(OWNER_ID, file_id, caption=caption,  # type: ignore[union-attr]
-                                     reply_markup=kb.as_markup())
-    except Exception as exc:  # noqa: BLE001
-        log.error("Chekni owner'ga yuborib bo'lmadi: %s", exc)
+    delivered = 0
+    for owner_id in OWNER_IDS:
+        try:
+            await message.bot.send_photo(owner_id, file_id, caption=caption,  # type: ignore[union-attr]
+                                         reply_markup=kb.as_markup())
+            delivered += 1
+        except Exception as exc:  # noqa: BLE001
+            log.error("Chekni owner'ga yuborib bo'lmadi (%s): %s", owner_id, exc)
+    if not delivered:
         # So'rov "pending" bo'lib qolmasin, foydalanuvchi qayta yubora olsin
         await db.decide_vip_request(req_id, "failed", 0)
         await message.answer(t(lang, "error"))
@@ -2953,15 +2946,10 @@ async def send_post(bot: Bot, chat_id: int, anime: asyncpg.Record, protect: bool
     ep_count = await db.count_episodes(anime["id"])
     text = build_post_text(anime, main_url, ep_count)
     try:
-        me = await bot.me()
-        watch = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-            text="▶️ Ko'rish", url=f"https://t.me/{me.username}?start=anime_{anime['id']}")]])
         if anime["photo_id"]:
-            await bot.send_photo(chat_id, anime["photo_id"], caption=text,
-                                 reply_markup=watch, protect_content=protect)
+            await bot.send_photo(chat_id, anime["photo_id"], caption=text, protect_content=protect)
         else:
-            await bot.send_message(chat_id, text, reply_markup=watch,
-                                   protect_content=protect)
+            await bot.send_message(chat_id, text, protect_content=protect)
         return True
     except Exception as exc:  # noqa: BLE001
         log.error("Post yuborib bo'lmadi (chat %s): %s", chat_id, exc)
@@ -3667,7 +3655,7 @@ async def on_error(event: ErrorEvent) -> bool:
 
 
 async def main() -> None:
-    missing = [n for n, v in (("BOT_TOKEN", BOT_TOKEN), ("OWNER_ID", OWNER_ID),
+    missing = [n for n, v in (("BOT_TOKEN", BOT_TOKEN), ("OWNER_ID", OWNER_IDS),
                               ("DATABASE_URL", DATABASE_URL)) if not v]
     if missing:
         log.critical("Muhit o'zgaruvchilari yo'q: %s", ", ".join(missing))
