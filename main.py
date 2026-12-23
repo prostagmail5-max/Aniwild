@@ -41,7 +41,7 @@ from aiogram.exceptions import (
     TelegramForbiddenError,
     TelegramRetryAfter,
 )
-from aiogram.filters import BaseFilter, Command, CommandStart
+from aiogram.filters import BaseFilter, Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -1877,8 +1877,15 @@ async def send_welcome(message: Message, user: asyncpg.Record, lang: str) -> Non
 
 # ---------------- /start, til ----------------
 @user_router.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext, user: asyncpg.Record, lang: str) -> None:
+async def cmd_start(message: Message, command: CommandObject, state: FSMContext,
+                    user: asyncpg.Record, lang: str) -> None:
     await state.clear()
+    prefix, _, raw_id = (command.args or "").partition("_")
+    if prefix == "anime" and raw_id.isdecimal() and len(raw_id) <= 18:
+        anime = await db.get_anime(int(raw_id))
+        if anime:
+            await show_anime(message, anime, user, lang)
+            return
     await send_welcome(message, user, lang)
 
 
@@ -2946,10 +2953,15 @@ async def send_post(bot: Bot, chat_id: int, anime: asyncpg.Record, protect: bool
     ep_count = await db.count_episodes(anime["id"])
     text = build_post_text(anime, main_url, ep_count)
     try:
+        me = await bot.me()
+        markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+            text="▶️ Tomosha qilish",
+            url=f"https://t.me/{me.username}?start=anime_{anime['id']}")]])
         if anime["photo_id"]:
-            await bot.send_photo(chat_id, anime["photo_id"], caption=text, protect_content=protect)
+            await bot.send_photo(chat_id, anime["photo_id"], caption=text,
+                                 reply_markup=markup, protect_content=protect)
         else:
-            await bot.send_message(chat_id, text, protect_content=protect)
+            await bot.send_message(chat_id, text, reply_markup=markup, protect_content=protect)
         return True
     except Exception as exc:  # noqa: BLE001
         log.error("Post yuborib bo'lmadi (chat %s): %s", chat_id, exc)
